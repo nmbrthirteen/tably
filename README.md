@@ -15,6 +15,22 @@ That is the whole product. Nothing to set up.
 - If you type an address or pick a bookmark for a page that is already open, Tably switches to that tab. A new tab page you typed into closes. A web page you typed over goes back to what it showed. Opening a separate tab on purpose, such as Alt+Enter, still opens one.
 - Tabs opened from a pinned tab are not grouped, so the pinned tab stays pinned.
 
+## Tidy tabs
+
+Click the Tably toolbar icon or press Option+Shift+T (Alt+Shift+T on Windows and Linux) to tidy the current window.
+
+- Tably sorts loose tabs into topic groups with Chrome's built-in AI model, Gemini Nano. It runs on your device.
+- Your existing groups keep their names. Loose tabs that fit one join it.
+- Duplicate tabs close. Tably keeps the active, playing, or pinned copy, or else the most recently used one.
+- Groups move right after pinned tabs, most recently used first. Loose tabs go to the end.
+- Every group except the active one collapses.
+
+A window also tidies itself once 8 tabs sit outside any group. This automatic tidy only groups tabs. It never closes, moves, or collapses anything, and it waits 10 minutes before running again.
+
+When Tably makes a group from a link, it first names the group after the website. Once the new page loads, the model gives the group a topic name, unless you renamed it already.
+
+Without the built-in model, Tably groups loose tabs by website, and link groups keep the website name. The model needs desktop Chrome 138 or later and about 22 GB of free disk space.
+
 ## Permissions
 
 Tably asks for:
