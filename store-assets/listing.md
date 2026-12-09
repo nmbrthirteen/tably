@@ -10,6 +10,8 @@ Tably keeps link trails together.
 
 When you open a link in a new tab, Tably creates a native browser tab group with the original tab and the new tab. If the original tab is already grouped, the new tab joins that group. Then Tably switches you into the new tab.
 
+If the page is already open in another tab, Tably takes you there and closes the duplicate.
+
 New groups are named after the original tab's website. Existing groups keep their name.
 
 Nothing to set up. It just runs.
@@ -22,9 +24,9 @@ Tably automatically groups tabs opened from other tabs.
 
 Tably uses `tabGroups` to create and update native Chromium tab groups.
 
-Tably uses `tabs` to read the original tab URL and name the group after the website.
+Tably uses `tabs` to read the original tab URL, name the group after the website, and find a tab that already has the linked page open.
 
-Tably uses `webNavigation` to learn which tab opened a new tab. It runs no content script, does not read page content, collect browsing data, or send anything to a server.
+Tably uses `webNavigation` to learn which tab opened a new tab and where a link lands after redirects. It runs no content script, does not read page content, collect browsing data, or send anything to a server.
 
 ## Test Instructions
 
