@@ -14,11 +14,13 @@ If the page is already open in another tab, Tably takes you there and closes the
 
 New groups are named after the original tab's website. Existing groups keep their name.
 
+Click the toolbar icon or press Option+Shift+T to tidy a window. Tably sorts loose tabs into topic groups with Chrome's built-in AI, which runs on your device. It closes duplicate tabs, puts recently used groups first, and collapses the rest. A window with 8 or more loose tabs groups itself automatically.
+
 Nothing to set up. It just runs.
 
 ## Single Purpose
 
-Tably automatically groups tabs opened from other tabs.
+Tably organizes your tabs into native tab groups.
 
 ## Permission Justification
 
@@ -31,3 +33,5 @@ Tably uses `webNavigation` to learn which tab opened a new tab, where a link lan
 ## Test Instructions
 
 Install the extension, open any website, then Command-click, Control-click, middle-click, or context-menu open a link in a new tab. Confirm that the original tab and opened tab are placed in a native tab group and that the opened tab becomes active.
+
+Open several tabs on two topics, then click the Tably toolbar icon. Confirm that the tabs are sorted into named groups.

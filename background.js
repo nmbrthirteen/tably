@@ -1,5 +1,18 @@
-const NO_GROUP = -1;
-const GROUP_TITLE = "Tably";
+import {
+  NO_GROUP,
+  activateTab,
+  closeTab,
+  enqueue,
+  getSiteName,
+  getTab,
+  groupTabs,
+  isWebUrl,
+  normalizeUrl,
+  updateGroupTitle
+} from "./tabs.js";
+import { nameLinkGroup } from "./link-names.js";
+import { registerTidyTriggers } from "./tidy.js";
+
 const WEB_PAGES = { url: [{ schemes: ["http", "https"] }] };
 
 // Links and typed addresses often redirect before they land (302s, or wrapper
@@ -19,15 +32,7 @@ const watchedTabs = new Map();
 // or opening a bookmark in a new tab. The user asked for a separate tab.
 const explicitNewTabs = new Set();
 
-// Events are processed one at a time. Reading the opener while an earlier
-// event is still creating its group would create a second group.
-let queue = Promise.resolve();
-
-function enqueue(task) {
-  queue = queue
-    .then(task)
-    .catch((error) => console.error("Tably failed to handle a tab", error));
-}
+registerTidyTriggers();
 
 chrome.tabs.onCreated.addListener((tab) => {
   if (isWebUrl(tab.pendingUrl || tab.url)) {
@@ -93,6 +98,10 @@ async function handleNavigationTarget({ sourceTabId, tabId, url }) {
 
   const createdGroupId = await groupWithOpener(opener, tab);
   const watch = watchedTabs.get(tabId);
+
+  if (createdGroupId !== NO_GROUP) {
+    nameLinkGroup(createdGroupId, getSiteName(opener), tab.id);
+  }
 
   if (watch) {
     watch.createdGroupId = createdGroupId;
@@ -183,14 +192,6 @@ async function leaveTypedTab(tab) {
   }
 }
 
-async function closeTab(tabId) {
-  try {
-    await chrome.tabs.remove(tabId);
-  } catch {
-    // The tab is already gone.
-  }
-}
-
 
 async function findOpenTab(url, { excludeIds, incognito, windowId, groupId }) {
   const target = normalizeUrl(url);
@@ -252,7 +253,7 @@ async function groupWithOpener(opener, tab) {
   });
 
   if (groupId !== NO_GROUP) {
-    await updateGroupTitle(groupId, getGroupTitle(opener));
+    await updateGroupTitle(groupId, getSiteName(opener));
   }
 
   return groupId;
@@ -272,83 +273,4 @@ async function dissolveIfOnlyOpenerLeft(groupId, openerId) {
       // The opener closed in the meantime.
     }
   }
-}
-
-async function groupTabs(options) {
-  try {
-    return await chrome.tabs.group(options);
-  } catch {
-    // A tab or group closed before grouping finished.
-    return NO_GROUP;
-  }
-}
-
-async function updateGroupTitle(groupId, title) {
-  try {
-    await chrome.tabGroups.update(groupId, { title });
-  } catch {
-    // The group may already be gone.
-  }
-}
-
-function getGroupTitle(tab) {
-  try {
-    const url = new URL(tab.url || tab.pendingUrl);
-
-    // Browser pages such as chrome://newtab have a hostname too.
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return GROUP_TITLE;
-    }
-
-    return url.hostname.replace(/^www\./, "") || GROUP_TITLE;
-  } catch {
-    return GROUP_TITLE;
-  }
-}
-
-async function activateTab(tab) {
-  try {
-    await chrome.tabs.update(tab.id, { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true });
-  } catch {
-    // The tab or window may already be gone.
-  }
-}
-
-async function getTab(tabId) {
-  try {
-    return await chrome.tabs.get(tabId);
-  } catch {
-    return null;
-  }
-}
-
-// Two addresses count as the same page when they differ only by fragment or
-// a trailing slash.
-function normalizeUrl(value) {
-  if (!value) {
-    return null;
-  }
-
-  try {
-    const url = new URL(value);
-
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return null;
-    }
-
-    url.hash = "";
-
-    if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
-      url.pathname = url.pathname.slice(0, -1);
-    }
-
-    return url.href;
-  } catch {
-    return null;
-  }
-}
-
-function isWebUrl(value) {
-  return Boolean(value) && /^https?:/i.test(value);
 }
