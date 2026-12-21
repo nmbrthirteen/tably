@@ -26,6 +26,8 @@ Tably uses `tabGroups` to create and update native Chromium tab groups.
 
 Tably uses `tabs` to read the original tab URL, name the group after the website, and find a tab that already has the linked page open.
 
+Tably uses `storage` to remember which group each tab is in, so it can ungroup the last tab left in a group. This holds only tab and group ids, stays in memory, and clears when the browser closes.
+
 Tably uses `webNavigation` to learn which tab opened a new tab and where a link lands after redirects. It runs no content script, does not read page content, collect browsing data, or send anything to a server.
 
 ## Test Instructions

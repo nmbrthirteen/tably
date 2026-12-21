@@ -12,6 +12,7 @@ That is the whole product. Nothing to set up.
 - If the original tab is already grouped, the new tab joins that group.
 - Tably switches to the new tab.
 - If the link's page is already open in another tab, Tably switches to that tab and closes the duplicate. This also works when the link redirects to that page. Tabs in the original tab's group come first, then the current window, then other windows.
+- When a group drops to one tab, Tably ungroups that tab. This applies to every group, including ones you made yourself. A new group you start with one tab stays.
 - Tabs opened from a pinned tab are not grouped, so the pinned tab stays pinned.
 
 ## Permissions
@@ -21,6 +22,7 @@ Tably asks for:
 - `tabGroups`, to create and update native Chromium tab groups.
 - `tabs`, to read the original tab URL and name the group after the website.
 - `webNavigation`, to learn which tab opened a new tab and where a link lands after redirects.
+- `storage`, to remember which group each tab is in until the browser closes.
 
 It runs no content script and does not read page content.
 
