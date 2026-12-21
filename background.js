@@ -1,42 +1,51 @@
-const NO_GROUP = -1;
-const GROUP_TITLE = "Tably";
+import {
+  NO_GROUP,
+  activateTab,
+  closeTab,
+  enqueue,
+  getSiteName,
+  getTab,
+  groupTabs,
+  isWebUrl,
+  normalizeUrl,
+  updateGroupTitle
+} from "./tabs.js";
+import { nameLinkGroup } from "./link-names.js";
+import { registerLoneTabTriggers } from "./lone-tabs.js";
+import { registerTidyTriggers } from "./tidy.js";
+
 const WEB_PAGES = { url: [{ schemes: ["http", "https"] }] };
 
-// Links often redirect before they land (302s, or wrapper pages such as
-// google.com/url), so the final page is only known once the new tab commits.
-// New tabs are watched for this long while their redirects settle.
+// Links and typed addresses often redirect before they land (302s, or wrapper
+// pages such as google.com/url), so the final page is only known once the tab
+// commits. Tabs are watched for this long while their redirects settle.
 const REDIRECT_WATCH_MS = 10000;
 
-// Closing or moving a whole group passes through a one-tab state, so a group
-// must still have one tab after this long before it is ungrouped.
-const LONE_TAB_DELAY_MS = 500;
+// Address bar entries, search suggestions, and bookmarks mean "go to this
+// page", so an open tab with that page wins over loading it again.
+const GO_TO_PAGE_TRANSITIONS = new Set(["typed", "generated", "auto_bookmark"]);
 
-// Chrome rejects tab edits while the user drags a tab, so ungrouping retries
-// at the same interval.
-const LONE_TAB_ATTEMPTS = 20;
-const TAB_GROUPS_KEY = "tabGroups";
-
-// tabId -> { openerId, createdAt, commits }
+// tabId -> { origin: "link" | "typed", openerId, createdAt, commits }
 const watchedTabs = new Map();
 
-// tabId -> groupId for grouped tabs. Browser events do not say which group a
-// tab left. Mirrored to session storage because the worker stops when idle.
-let tabGroupIds = null;
+// Tabs created straight onto a web page, such as Alt+Enter in the address bar
+// or opening a bookmark in a new tab. The user asked for a separate tab.
+const explicitNewTabs = new Set();
 
-// Events are processed one at a time. Reading the opener while an earlier
-// event is still creating its group would create a second group.
-let queue = Promise.resolve();
+registerTidyTriggers();
+registerLoneTabTriggers();
 
-function enqueue(task) {
-  queue = queue
-    .then(task)
-    .catch((error) => console.error("Tably failed to handle a tab", error));
-}
+chrome.tabs.onCreated.addListener((tab) => {
+  if (isWebUrl(tab.pendingUrl || tab.url)) {
+    explicitNewTabs.add(tab.id);
+  }
+});
 
 chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
   // Registered before queueing because the first commit can arrive before
   // the queue reaches this tab.
   watchedTabs.set(details.tabId, {
+    origin: "link",
     openerId: details.sourceTabId,
     createdAt: Date.now(),
     commits: 0
@@ -46,39 +55,22 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
 }, WEB_PAGES);
 
 chrome.webNavigation.onCommitted.addListener((details) => {
-  if (details.frameId === 0 && watchedTabs.has(details.tabId)) {
-    enqueue(() => handleCommit(details));
+  if (details.frameId !== 0) {
+    return;
+  }
+
+  const explicitNewTab = explicitNewTabs.delete(details.tabId);
+  const goToPage =
+    !explicitNewTab && GO_TO_PAGE_TRANSITIONS.has(details.transitionType);
+
+  if (watchedTabs.has(details.tabId) || goToPage) {
+    enqueue(() => handleCommit(details, goToPage));
   }
 }, WEB_PAGES);
 
-chrome.runtime.onInstalled.addListener(() => enqueue(recordOpenTabs));
-chrome.runtime.onStartup.addListener(() => enqueue(recordOpenTabs));
-
-chrome.tabs.onCreated.addListener((tab) => {
-  enqueue(() => recordGroup(tab.id, tab.groupId));
-});
-
-chrome.tabs.onUpdated.addListener((tabId, { groupId }) => {
-  if (groupId !== undefined) {
-    enqueue(() => handleGroupChange(tabId, groupId));
-  }
-});
-
-chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
-  enqueue(async () => {
-    const groupId = await recordGroup(removedTabId, NO_GROUP);
-    await recordGroup(addedTabId, groupId);
-  });
-});
-
-chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
+chrome.tabs.onRemoved.addListener((tabId) => {
   watchedTabs.delete(tabId);
-
-  enqueue(() =>
-    isWindowClosing
-      ? recordGroup(tabId, NO_GROUP)
-      : handleGroupChange(tabId, NO_GROUP)
-  );
+  explicitNewTabs.delete(tabId);
 });
 
 async function handleNavigationTarget({ sourceTabId, tabId, url }) {
@@ -104,27 +96,45 @@ async function handleNavigationTarget({ sourceTabId, tabId, url }) {
     return;
   }
 
-  await groupWithOpener(opener, tab);
+  const createdGroupId = await groupWithOpener(opener, tab);
+
+  if (createdGroupId !== NO_GROUP) {
+    nameLinkGroup(createdGroupId, getSiteName(opener), tab.id);
+  }
+
   await activateTab(tab);
 }
 
-async function handleCommit({ tabId, url, transitionQualifiers }) {
-  const watch = watchedTabs.get(tabId);
+async function handleCommit(details, goToPage) {
+  const { tabId, url, transitionQualifiers } = details;
+  let watch = watchedTabs.get(tabId);
 
-  if (!watch) {
-    return;
+  if (watch) {
+    watch.commits += 1;
+
+    // Server redirects land in the first commit. Later commits only count
+    // when a page redirected on its own. Anything else is the user browsing.
+    const settling =
+      watch.commits === 1 || transitionQualifiers.includes("client_redirect");
+
+    if (!settling || Date.now() - watch.createdAt > REDIRECT_WATCH_MS) {
+      watchedTabs.delete(tabId);
+      watch = null;
+    }
   }
 
-  watch.commits += 1;
+  if (!watch) {
+    if (!goToPage) {
+      return;
+    }
 
-  // Server redirects land in the first commit. Later commits only count when
-  // a page redirected on its own. Anything else is the user browsing on.
-  const settling =
-    watch.commits === 1 || transitionQualifiers.includes("client_redirect");
-
-  if (!settling || Date.now() - watch.createdAt > REDIRECT_WATCH_MS) {
-    watchedTabs.delete(tabId);
-    return;
+    watch = {
+      origin: "typed",
+      openerId: null,
+      createdAt: Date.now(),
+      commits: 1
+    };
+    watchedTabs.set(tabId, watch);
   }
 
   const tab = await getTab(tabId);
@@ -146,8 +156,35 @@ async function handleCommit({ tabId, url, transitionQualifiers }) {
   }
 
   watchedTabs.delete(tabId);
+
+  if (watch.origin === "typed") {
+    await activateTab(openTab);
+    await leaveTypedTab(tab);
+    return;
+  }
+
   await switchToOpenTab(openTab, tab);
 }
+
+// The typed tab returns to the page it showed before. A tab that was a new
+// tab page, or had nothing before, closes. Going back works even when the
+// worker just woke up, when the tab already reports the new address and the
+// old one is lost.
+async function leaveTypedTab(tab) {
+  try {
+    await chrome.tabs.goBack(tab.id);
+  } catch {
+    await closeTab(tab.id);
+    return;
+  }
+
+  const after = await getTab(tab.id);
+
+  if (after && !isWebUrl(after.pendingUrl || after.url)) {
+    await closeTab(tab.id);
+  }
+}
+
 
 async function findOpenTab(url, { excludeIds, incognito, windowId, groupId }) {
   const target = normalizeUrl(url);
@@ -184,18 +221,14 @@ async function switchToOpenTab(openTab, newTab) {
   // Activate first so the browser does not briefly select a neighbor tab
   // when the duplicate closes.
   await activateTab(openTab);
-
-  try {
-    await chrome.tabs.remove(newTab.id);
-  } catch {
-    // The user may have closed the duplicate already.
-  }
+  await closeTab(newTab.id);
 }
 
+// Returns the id of a group Tably created, or NO_GROUP.
 async function groupWithOpener(opener, tab) {
   // Grouping a pinned tab unpins it.
   if (opener.pinned || tab.pinned) {
-    return;
+    return NO_GROUP;
   }
 
   // Chrome usually puts the new tab in the opener's group by itself.
@@ -204,7 +237,7 @@ async function groupWithOpener(opener, tab) {
       await groupTabs({ groupId: opener.groupId, tabIds: [tab.id] });
     }
 
-    return;
+    return NO_GROUP;
   }
 
   const groupId = await groupTabs({
@@ -213,161 +246,8 @@ async function groupWithOpener(opener, tab) {
   });
 
   if (groupId !== NO_GROUP) {
-    await updateGroupTitle(groupId, getGroupTitle(opener));
-  }
-}
-
-async function handleGroupChange(tabId, groupId) {
-  const previousGroupId = await recordGroup(tabId, groupId);
-
-  if (previousGroupId !== NO_GROUP && previousGroupId !== groupId) {
-    scheduleLoneTabCheck(previousGroupId, LONE_TAB_ATTEMPTS);
-  }
-}
-
-function scheduleLoneTabCheck(groupId, attemptsLeft) {
-  setTimeout(
-    () => enqueue(() => ungroupLoneTab(groupId, attemptsLeft - 1)),
-    LONE_TAB_DELAY_MS
-  );
-}
-
-async function ungroupLoneTab(groupId, attemptsLeft) {
-  const tabs = await chrome.tabs.query({ groupId });
-
-  if (tabs.length !== 1) {
-    return;
+    await updateGroupTitle(groupId, getSiteName(opener));
   }
 
-  try {
-    await chrome.tabs.ungroup(tabs[0].id);
-  } catch (error) {
-    if (attemptsLeft === 0) {
-      throw error;
-    }
-
-    scheduleLoneTabCheck(groupId, attemptsLeft);
-  }
-}
-
-async function recordOpenTabs() {
-  tabGroupIds = await readOpenTabGroupIds();
-  await saveTabGroupIds();
-}
-
-async function readOpenTabGroupIds() {
-  const tabs = await chrome.tabs.query({});
-
-  return new Map(
-    tabs
-      .filter((tab) => tab.groupId !== NO_GROUP)
-      .map((tab) => [tab.id, tab.groupId])
-  );
-}
-
-// Returns the group the tab was in before.
-async function recordGroup(tabId, groupId) {
-  tabGroupIds ??= await loadTabGroupIds();
-
-  const previousGroupId = tabGroupIds.get(tabId) ?? NO_GROUP;
-
-  if (previousGroupId === groupId) {
-    return previousGroupId;
-  }
-
-  if (groupId === NO_GROUP) {
-    tabGroupIds.delete(tabId);
-  } else {
-    tabGroupIds.set(tabId, groupId);
-  }
-
-  await saveTabGroupIds();
-  return previousGroupId;
-}
-
-async function loadTabGroupIds() {
-  const { [TAB_GROUPS_KEY]: entries } =
-    await chrome.storage.session.get(TAB_GROUPS_KEY);
-
-  // Nothing is stored yet after the extension is turned off and on again.
-  return Array.isArray(entries) ? new Map(entries) : readOpenTabGroupIds();
-}
-
-async function saveTabGroupIds() {
-  await chrome.storage.session.set({ [TAB_GROUPS_KEY]: [...tabGroupIds] });
-}
-
-async function groupTabs(options) {
-  try {
-    return await chrome.tabs.group(options);
-  } catch {
-    // A tab or group closed before grouping finished.
-    return NO_GROUP;
-  }
-}
-
-async function updateGroupTitle(groupId, title) {
-  try {
-    await chrome.tabGroups.update(groupId, { title });
-  } catch {
-    // The group may already be gone.
-  }
-}
-
-function getGroupTitle(tab) {
-  try {
-    const url = new URL(tab.url || tab.pendingUrl);
-
-    // Browser pages such as chrome://newtab have a hostname too.
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return GROUP_TITLE;
-    }
-
-    return url.hostname.replace(/^www\./, "") || GROUP_TITLE;
-  } catch {
-    return GROUP_TITLE;
-  }
-}
-
-async function activateTab(tab) {
-  try {
-    await chrome.tabs.update(tab.id, { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true });
-  } catch {
-    // The tab or window may already be gone.
-  }
-}
-
-async function getTab(tabId) {
-  try {
-    return await chrome.tabs.get(tabId);
-  } catch {
-    return null;
-  }
-}
-
-// Two addresses count as the same page when they differ only by fragment or
-// a trailing slash.
-function normalizeUrl(value) {
-  if (!value) {
-    return null;
-  }
-
-  try {
-    const url = new URL(value);
-
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return null;
-    }
-
-    url.hash = "";
-
-    if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
-      url.pathname = url.pathname.slice(0, -1);
-    }
-
-    return url.href;
-  } catch {
-    return null;
-  }
+  return groupId;
 }
