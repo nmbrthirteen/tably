@@ -7,8 +7,21 @@ const WEB_PAGES = { url: [{ schemes: ["http", "https"] }] };
 // New tabs are watched for this long while their redirects settle.
 const REDIRECT_WATCH_MS = 10000;
 
-// tabId -> { openerId, createdAt, commits, createdGroupId }
+// Closing or moving a whole group passes through a one-tab state, so a group
+// must still have one tab after this long before it is ungrouped.
+const LONE_TAB_DELAY_MS = 500;
+
+// Chrome rejects tab edits while the user drags a tab, so ungrouping retries
+// at the same interval.
+const LONE_TAB_ATTEMPTS = 20;
+const TAB_GROUPS_KEY = "tabGroups";
+
+// tabId -> { openerId, createdAt, commits }
 const watchedTabs = new Map();
+
+// tabId -> groupId for grouped tabs. Browser events do not say which group a
+// tab left. Mirrored to session storage because the worker stops when idle.
+let tabGroupIds = null;
 
 // Events are processed one at a time. Reading the opener while an earlier
 // event is still creating its group would create a second group.
@@ -26,8 +39,7 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
   watchedTabs.set(details.tabId, {
     openerId: details.sourceTabId,
     createdAt: Date.now(),
-    commits: 0,
-    createdGroupId: NO_GROUP
+    commits: 0
   });
 
   enqueue(() => handleNavigationTarget(details));
@@ -39,8 +51,34 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   }
 }, WEB_PAGES);
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.runtime.onInstalled.addListener(() => enqueue(recordOpenTabs));
+chrome.runtime.onStartup.addListener(() => enqueue(recordOpenTabs));
+
+chrome.tabs.onCreated.addListener((tab) => {
+  enqueue(() => recordGroup(tab.id, tab.groupId));
+});
+
+chrome.tabs.onUpdated.addListener((tabId, { groupId }) => {
+  if (groupId !== undefined) {
+    enqueue(() => handleGroupChange(tabId, groupId));
+  }
+});
+
+chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  enqueue(async () => {
+    const groupId = await recordGroup(removedTabId, NO_GROUP);
+    await recordGroup(addedTabId, groupId);
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
   watchedTabs.delete(tabId);
+
+  enqueue(() =>
+    isWindowClosing
+      ? recordGroup(tabId, NO_GROUP)
+      : handleGroupChange(tabId, NO_GROUP)
+  );
 });
 
 async function handleNavigationTarget({ sourceTabId, tabId, url }) {
@@ -66,13 +104,7 @@ async function handleNavigationTarget({ sourceTabId, tabId, url }) {
     return;
   }
 
-  const createdGroupId = await groupWithOpener(opener, tab);
-  const watch = watchedTabs.get(tabId);
-
-  if (watch) {
-    watch.createdGroupId = createdGroupId;
-  }
-
+  await groupWithOpener(opener, tab);
   await activateTab(tab);
 }
 
@@ -115,7 +147,6 @@ async function handleCommit({ tabId, url, transitionQualifiers }) {
 
   watchedTabs.delete(tabId);
   await switchToOpenTab(openTab, tab);
-  await dissolveIfOnlyOpenerLeft(watch.createdGroupId, watch.openerId);
 }
 
 async function findOpenTab(url, { excludeIds, incognito, windowId, groupId }) {
@@ -161,11 +192,10 @@ async function switchToOpenTab(openTab, newTab) {
   }
 }
 
-// Returns the id of a group Tably created, or NO_GROUP.
 async function groupWithOpener(opener, tab) {
   // Grouping a pinned tab unpins it.
   if (opener.pinned || tab.pinned) {
-    return NO_GROUP;
+    return;
   }
 
   // Chrome usually puts the new tab in the opener's group by itself.
@@ -174,7 +204,7 @@ async function groupWithOpener(opener, tab) {
       await groupTabs({ groupId: opener.groupId, tabIds: [tab.id] });
     }
 
-    return NO_GROUP;
+    return;
   }
 
   const groupId = await groupTabs({
@@ -185,24 +215,86 @@ async function groupWithOpener(opener, tab) {
   if (groupId !== NO_GROUP) {
     await updateGroupTitle(groupId, getGroupTitle(opener));
   }
-
-  return groupId;
 }
 
-async function dissolveIfOnlyOpenerLeft(groupId, openerId) {
-  if (groupId === NO_GROUP) {
+async function handleGroupChange(tabId, groupId) {
+  const previousGroupId = await recordGroup(tabId, groupId);
+
+  if (previousGroupId !== NO_GROUP && previousGroupId !== groupId) {
+    scheduleLoneTabCheck(previousGroupId, LONE_TAB_ATTEMPTS);
+  }
+}
+
+function scheduleLoneTabCheck(groupId, attemptsLeft) {
+  setTimeout(
+    () => enqueue(() => ungroupLoneTab(groupId, attemptsLeft - 1)),
+    LONE_TAB_DELAY_MS
+  );
+}
+
+async function ungroupLoneTab(groupId, attemptsLeft) {
+  const tabs = await chrome.tabs.query({ groupId });
+
+  if (tabs.length !== 1) {
     return;
   }
 
-  const tabs = await chrome.tabs.query({ groupId });
-
-  if (tabs.length === 1 && tabs[0].id === openerId) {
-    try {
-      await chrome.tabs.ungroup(openerId);
-    } catch {
-      // The opener closed in the meantime.
+  try {
+    await chrome.tabs.ungroup(tabs[0].id);
+  } catch (error) {
+    if (attemptsLeft === 0) {
+      throw error;
     }
+
+    scheduleLoneTabCheck(groupId, attemptsLeft);
   }
+}
+
+async function recordOpenTabs() {
+  tabGroupIds = await readOpenTabGroupIds();
+  await saveTabGroupIds();
+}
+
+async function readOpenTabGroupIds() {
+  const tabs = await chrome.tabs.query({});
+
+  return new Map(
+    tabs
+      .filter((tab) => tab.groupId !== NO_GROUP)
+      .map((tab) => [tab.id, tab.groupId])
+  );
+}
+
+// Returns the group the tab was in before.
+async function recordGroup(tabId, groupId) {
+  tabGroupIds ??= await loadTabGroupIds();
+
+  const previousGroupId = tabGroupIds.get(tabId) ?? NO_GROUP;
+
+  if (previousGroupId === groupId) {
+    return previousGroupId;
+  }
+
+  if (groupId === NO_GROUP) {
+    tabGroupIds.delete(tabId);
+  } else {
+    tabGroupIds.set(tabId, groupId);
+  }
+
+  await saveTabGroupIds();
+  return previousGroupId;
+}
+
+async function loadTabGroupIds() {
+  const { [TAB_GROUPS_KEY]: entries } =
+    await chrome.storage.session.get(TAB_GROUPS_KEY);
+
+  // Nothing is stored yet after the extension is turned off and on again.
+  return Array.isArray(entries) ? new Map(entries) : readOpenTabGroupIds();
+}
+
+async function saveTabGroupIds() {
+  await chrome.storage.session.set({ [TAB_GROUPS_KEY]: [...tabGroupIds] });
 }
 
 async function groupTabs(options) {
